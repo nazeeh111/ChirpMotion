@@ -1,6 +1,7 @@
 #define _POSIX_C_SOURCE 200809L
 #include "chirpmotion.h"
 #include <errno.h>
+#include <float.h>
 #include <math.h>
 #include <stdarg.h>
 #include <stdlib.h>
@@ -31,7 +32,7 @@ static const char *number(double value,char buffer[32]) {
     return buffer;
 }
 static int alignment(CMAudio *audio,const double *model,size_t period,CMHeap *heap,
-                     uint64_t *first,double *best,CMError *error) {
+                     uint64_t *first,double *best,double *selected,CMError *error) {
     CMComplex *block=cm_alloc(heap,CORRELATION_FFT,sizeof *block,error);
     CMComplex *kernel=cm_alloc(heap,CORRELATION_FFT,sizeof *kernel,error);
     double *history=cm_alloc(heap,period-1,sizeof *history,error);
@@ -45,6 +46,10 @@ static int alignment(CMAudio *audio,const double *model,size_t period,CMHeap *he
     }
     if (cm_fft(kernel,CORRELATION_FFT,0,error)!=0) goto done;
     *best=0; *first=0;
+    /* Raw PCM16 counts and WAVE counts scaled by 2^-15 yield window
+       energies of at most 1922 * 2^30 integer units, each 1 or 2^-30.
+       All rolling updates are exact, including the return to silence. */
+    _Static_assert(FLT_RADIX==2 && DBL_MANT_DIG>=42, "exact PCM16 rolling sums");
     /* Two full-input scans retain the global-maximum/earliest-99% rule. */
     for (unsigned pass=0;pass<2;++pass) {
         if (cm_audio_seek(audio,0,error)!=0) goto done;
@@ -72,11 +77,6 @@ static int alignment(CMAudio *audio,const double *model,size_t period,CMHeap *he
                 double old=ring[slot],sample=samples[i]; ring[slot]=sample;
                 energy+=sample*sample-old*old; ++seen;
                 if (seen<period) continue;
-                /* Recompute near zero to avoid subtraction residue masquerading as signal. */
-                if (energy<1e-12*model_energy) {
-                    energy=0;
-                    for (size_t j=0;j<period;++j) energy+=ring[j]*ring[j];
-                }
                 double score=energy>0 ? fabs(block[period-1+i].real)/sqrt(energy*model_energy) : 0;
                 if (!isfinite(score) || score>1.00000001) {
                     cm_error(error,"correlation normalization failed"); goto done;
@@ -84,6 +84,7 @@ static int alignment(CMAudio *audio,const double *model,size_t period,CMHeap *he
                 if (score>1) score=1;
                 if (!pass) { if (score>*best) *best=score; }
                 else if (score>=0.99*(*best)-ALIGN_TOLERANCE) {
+                    if (selected) *selected=score;
                     *first=seen-period+1; result=0; goto done;
                 }
             }
@@ -100,11 +101,12 @@ done:
 typedef struct {
     const char *status;
     double competing, noise_rms, peak_to_noise, resolved_peak, resolved_valley;
+    int low_edge, high_edge, strong_competitor, second_maximum, high_background;
 } CMQuality;
 /* Heuristic screening, not a calibrated detection probability or physical accuracy. */
 static CMQuality spectrum_quality(const double *spectrum,size_t bins,size_t peak,
                                   double amplitude,size_t fft_length) {
-    CMQuality quality={"no_signal",0,0,NAN,0,NAN};
+    CMQuality quality={.status="no_signal", .peak_to_noise=NAN, .resolved_valley=NAN};
     if (amplitude==0) return quality;
     size_t guard=(150U*fft_length+CM_RATE-1)/CM_RATE, count=0;
     double sum=0;
@@ -138,9 +140,58 @@ static CMQuality spectrum_quality(const double *spectrum,size_t bins,size_t peak
         }
     }
     double hz=(double)peak*CM_RATE/fft_length;
-    quality.status=(hz<=150 || hz>=1350 || !count || quality.resolved_peak>0 ||
-        quality.competing>=0.65*amplitude || noise_relative>0.25) ? "ambiguous" : "usable";
+    quality.low_edge=hz<=150;
+    quality.high_edge=hz>=1350;
+    quality.strong_competitor=quality.competing>=0.65*amplitude;
+    quality.second_maximum=quality.resolved_peak>0;
+    quality.high_background=!count || noise_relative>0.25;
+    quality.status=(quality.low_edge || quality.high_edge || quality.strong_competitor ||
+                    quality.second_maximum || quality.high_background) ? "ambiguous" : "usable";
     return quality;
+}
+/* Three log magnitudes define a local parabola. Its vertex estimates the
+   tone frequency, never a new independent observation or a second source. */
+static double refine_peak(const double *spectrum,size_t bins,size_t peak,size_t fft_length) {
+    if (!peak || peak+1>=bins) return NAN;
+    double left=spectrum[peak-1], center=spectrum[peak], right=spectrum[peak+1];
+    if (!(left>0 && right>0 && left<center && right<center)) return NAN;
+    double a=log(left/center), b=log(right/center);
+    if (!isfinite(a) || !isfinite(b) || !(a+b<0)) return NAN;
+    double offset=0.5*(a-b)/(a+b);
+    if (!(fabs(offset)<0.5)) return NAN;
+    double hz=((double)peak+offset)*CM_RATE/fft_length;
+    return hz>150 && hz<1350 ? hz : NAN;
+}
+static int detail_row(Writer *cycles,CMError *error,CMDetails *details,const CMQuality *q,
+                      const double *spectrum,size_t bins,size_t peak,size_t fft_length) {
+    details->low_edge+=q->low_edge;
+    details->high_edge+=q->high_edge;
+    details->strong_competitor+=q->strong_competitor;
+    details->second_maximum+=q->second_maximum;
+    details->high_background+=q->high_background;
+    int usable=strcmp(q->status,"usable")==0;
+    double hz=usable ? refine_peak(spectrum,bins,peak,fft_length) : NAN;
+    double delay=hz/300000;
+    const char *status=!usable ? "screened" : isfinite(hz) ? "estimated" : "unresolved";
+    if (isfinite(hz)) ++details->refined;
+    char f[32],d[32],m[32];
+    return row(cycles,error,",%d,%d,%d,%d,%d,%s,%s,%s,%s\n",
+               q->low_edge,q->high_edge,q->strong_competitor,q->second_maximum,q->high_background,
+               status,number(hz,f),number(delay,d),number(delay*340,m));
+}
+static int detail_summary(Writer *writer,CMError *error,const CMDetails *d) {
+    char score[32];
+    return row(writer,error,
+        "  \"selected_alignment_score\": %s,\n"
+        "  \"quality_counts\": {\"usable\":%llu,\"ambiguous\":%llu,\"no_signal\":%llu},\n"
+        "  \"screen_counts\": {\"low_edge\":%llu,\"high_edge\":%llu,\"strong_competitor\":%llu,"
+        "\"second_maximum\":%llu,\"high_background\":%llu},\n"
+        "  \"refinement\": {\"method\":\"log-quadratic-3-bin\",\"estimated_sweeps\":%llu},\n",
+        number(d->selected_alignment_score,score),(unsigned long long)d->outcomes.usable,
+        (unsigned long long)d->outcomes.ambiguous,(unsigned long long)d->outcomes.no_signal,
+        (unsigned long long)d->low_edge,(unsigned long long)d->high_edge,
+        (unsigned long long)d->strong_competitor,(unsigned long long)d->second_maximum,
+        (unsigned long long)d->high_background,(unsigned long long)d->refined);
 }
 static int path_for(char path[1024],const char *directory,const char *name,CMError *error) {
     int size=snprintf(path,1024,"%s/%s",directory,name);
@@ -153,8 +204,8 @@ static int close_writer(Writer *writer,CMError *error) {
     if (fclose(file)!=0) { cm_error(error,"failed flushing or closing output"); return -1; }
     return 0;
 }
-int cm_analyze_with_outcomes(const char *input,const char *output,const CMOptions *options,
-                            CMReport *report,CMOutcomeCounts *outcomes,CMError *error) {
+static int analyze(const char *input,const char *output,const CMOptions *options,
+                   CMReport *report,CMOutcomeCounts *outcomes,CMDetails *details,CMError *error) {
     if (outcomes) memset(outcomes,0,sizeof *outcomes);
     if (!input || !output || !options || !report || !*output || strlen(output)>900 ||
         options->fft_length<1024 || options->fft_length>65536 ||
@@ -183,7 +234,8 @@ int cm_analyze_with_outcomes(const char *input,const char *output,const CMOption
     if (audio.frames<period) { cm_error(error,"input has no complete waveform cycle"); goto done; }
     report->start_sample=options->start_sample;
     if (!report->start_sample && alignment(&audio,model,period,&heap,&report->start_sample,
-                                         &report->alignment_score,error)!=0) goto done;
+                                         &report->alignment_score,
+                                         details ? &details->selected_alignment_score : NULL,error)!=0) goto done;
     if (!report->start_sample || report->start_sample>audio.frames ||
         audio.frames-(report->start_sample-1)<period) {
         cm_error(error,"start sample leaves no complete waveform cycle"); goto done;
@@ -211,7 +263,12 @@ int cm_analyze_with_outcomes(const char *input,const char *output,const CMOption
         if (!spectra.file) { cm_error(error,"cannot create spectrum output"); goto done; }
         if (row(&spectra,error,"cycle,sweep,frequency_hz,magnitude\n")!=0) goto done;
     }
-    if (row(&cycles,error,"cycle,sweep,start_seconds,peak_hz,relative_delay_seconds,relative_path_meters,relative_spectral_change,quality,peak_magnitude,competing_magnitude,noise_rms_magnitude,peak_to_noise_rms,resolved_competing_magnitude,resolved_valley_magnitude\n")!=0) goto done;
+    if (row(&cycles,error,
+            "cycle,sweep,start_seconds,peak_hz,relative_delay_seconds,relative_path_meters,"
+            "relative_spectral_change,quality,peak_magnitude,competing_magnitude,noise_rms_magnitude,"
+            "peak_to_noise_rms,resolved_competing_magnitude,resolved_valley_magnitude%s\n",
+            details ? ",low_edge,high_edge,strong_competitor,second_maximum,high_background,"
+                      "refinement,refined_peak_hz,refined_delay_seconds,refined_path_meters" : "")!=0) goto done;
     for (uint64_t cycle=0;cycle<report->cycles;++cycle) for (size_t c=0;c<channels;++c) {
         memset(transform,0,options->fft_length*sizeof *transform);
         for (size_t j=0;j<CM_SWEEP;++j) {
@@ -238,10 +295,11 @@ int cm_analyze_with_outcomes(const char *input,const char *output,const CMOption
         double path=delay*340;
         double time=(double)(report->prefix_samples+cycle*period+c*CM_SWEEP)/CM_RATE;
         char a[32],b[32],d[32],e[32],f[32],g[32],h[32],i[32],j[32],l[32];
-        if (row(&cycles,error,"%llu,%zu,%.17g,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s\n",(unsigned long long)cycle,c,time,
+        if (row(&cycles,error,"%llu,%zu,%.17g,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s%s",(unsigned long long)cycle,c,time,
                 number(peak_hz,a),number(delay,b),number(path,d),number(change,e),quality.status,
                 number(amplitude,f),number(quality.competing,g),number(quality.noise_rms,h),number(quality.peak_to_noise,i),
-                number(quality.resolved_peak,j),number(quality.resolved_valley,l))!=0) goto done;
+                number(quality.resolved_peak,j),number(quality.resolved_valley,l),details ? "" : "\n")!=0) goto done;
+        if (details && detail_row(&cycles,error,details,&quality,spectrum,bins,peak,options->fft_length)!=0) goto done;
         if (outcomes) {
             if (strcmp(quality.status,"usable")==0) ++outcomes->usable;
             else if (strcmp(quality.status,"ambiguous")==0) ++outcomes->ambiguous;
@@ -255,8 +313,10 @@ int cm_analyze_with_outcomes(const char *input,const char *output,const CMOption
     summary.file=fopen(summary_path,"wx");
     if (!summary.file) { cm_error(error,"cannot create summary output"); goto done; }
     char score[32];
+    if (row(&summary,error,"{\n  \"format\": \"chirpmotion.native/v%d\",\n",details ? 2 : 1)!=0 ||
+        (details && detail_summary(&summary,error,details)!=0)) goto done;
     if (row(&summary,error,
-        "{\n  \"format\": \"chirpmotion.native/v1\",\n  \"mode\": \"%s\",\n"
+        "  \"mode\": \"%s\",\n"
         "  \"input_format\": \"%s\",\n  \"amplitude_scale\": \"%s\",\n"
         "  \"sample_rate_hz\": 48000,\n  \"sweep_samples\": 961,\n"
         "  \"input_frames\": %llu,\n  \"input_channels\": %u,\n  \"selected_channel\": %u,\n"
@@ -301,6 +361,17 @@ done:
     }
     cm_free(spectrum); cm_free(previous); cm_free(transform); cm_free(model);
     return result;
+}
+
+int cm_analyze_detailed(const char *input,const char *output,const CMOptions *options,
+                        CMReport *report,CMDetails *details,CMError *error) {
+    if (!details) { cm_error(error,"missing details output"); return -1; }
+    *details=(CMDetails){.selected_alignment_score=NAN};
+    return analyze(input,output,options,report,&details->outcomes,details,error);
+}
+int cm_analyze_with_outcomes(const char *input,const char *output,const CMOptions *options,
+                            CMReport *report,CMOutcomeCounts *outcomes,CMError *error) {
+    return analyze(input,output,options,report,outcomes,NULL,error);
 }
 
 int cm_analyze(const char *input,const char *output,const CMOptions *options,

@@ -2,7 +2,7 @@
 
 Stream acoustic chirp recordings into cycle measurements and optional spectra on macOS or Linux. The program uses C17, the system math library and seekable files. It acquires no audio and makes no remote calls.
 
-Current development source identifies as `0.1.1-dev.0` with `build/chirpmotion-native --version`. The earlier `native-v0.1.0` release package and retained output records remain historical; the output format remains `chirpmotion.native/v1`.
+Current development source identifies as `0.1.1-dev.0` with `build/chirpmotion-native --version`. The earlier `native-v0.1.0` release package and retained output records remain historical; the default output remains `chirpmotion.native/v1`. Add `--details` for the v2 columns and summary fields.
 
 ```sh
 make check demo
@@ -50,6 +50,78 @@ The destination must be a new directory with an existing parent. Results are:
 
 Undefined numeric values use `null` in JSON and CSV. An explicit start has no alignment score. A zero spectrum has no peak; spectral change is undefined for the first cycle or after a zero previous spectrum. Files are written as `.partial` and the completed summary is finalized last. A failed write, limit or close leaves an owned directory marked `INCOMPLETE.txt`, without a completed summary. Existing destinations are never replaced.
 
+## Detailed output
+
+```sh
+build/chirpmotion-native --input recording.wav --channel 2 --mode alternating \
+  --details --output explained-run
+```
+
+This selects `chirpmotion.native/v2`. Keep using v1 for readers that expect an
+exact column count. Detailed output **retains every v1 measurement** and appends
+five integer flags to `cycles.csv` plus the refinement fields below. In
+`summary.json`, `quality_counts` counts rows once and `screen_counts` counts all
+flags that apply. A row with two flags still represents one sweep. A
+`no_signal` row has no peak to screen and all five flags are zero.
+
+| Flag | Meaning | What to check |
+| --- | --- | --- |
+| `low_edge` | Dominant bin ≤ 150 Hz | Timing origin or a dominant direct arrival |
+| `high_edge` | Dominant bin ≥ 1350 Hz | Whether the beat is inside the modeled band |
+| `strong_competitor` | A sample outside the guard reaches 65% of the peak | Other components or interference |
+| `second_maximum` | Another strong maximum is separated by a sufficiently deep valley | Both sides of the dominant peak in `spectra.csv` |
+| `high_background` | Outside-guard RMS exceeds one quarter of the peak, or no outside bins exist | Channel and recording quality |
+
+Automatic alignment still uses the earliest qualifying match. The original
+`alignment_score` is the global maximum. `selected_alignment_score` belongs to
+the returned start. Both are null for a supplied start. On the bundled
+`e6.pcm` run with `--mode alternating`, sample 1,214,559 was selected, scoring
+0.677494 against a global maximum of 0.683794. **914 of 918 sweeps were
+withheld.** The recording has no independent target positions.
+
+The optional estimate is reported separately as `refined_peak_hz`,
+`refined_delay_seconds` and `refined_path_meters`. Read `refinement` first.
+
+- **estimated** means the raw peak passed screening and the fitted vertex
+  was inside the usable band and within half a bin of the peak.
+- **screened** leaves all three fields null when the original screen withheld
+  a path. Interpolation cannot reverse that decision.
+- **unresolved** leaves them null when a usable raw bin has no unique local
+  three-point fit with positive neighbors, or the estimate reaches an edge.
+
+Let L, C and R be the adjacent magnitudes around a strict interior maximum C.
+Using a = log(L/C) and b = log(R/C), the fitted offset in bins is
+`0.5 × (a − b) / (a + b)`. Add the offset to the bin index and multiply by
+the bin spacing. This follows [Smith’s sinusoidal peak interpolation](https://dsprelated.com/freebooks/SASP/Sinusoidal_Peak_Interpolation.html).
+Window shape can bias the result, as discussed in [the comparison of spectral
+scalings](https://www.mdpi.com/2076-3417/6/10/306). No extra FFT or recording
+buffer is required. Finer frequency estimation for a single component does
+not resolve nearby components or improve physical bandwidth.
+
+### Reproduce a controlled comparison
+
+```sh
+python3 tests/test_details.py build/chirpmotion-native
+```
+
+These errors use 120 known carrier delays in both sweep directions, with
+a fixed timing origin, PCM16 quantization and no added noise. Each transform
+analyzes the same 240 synthetic sweeps. The generator chooses the frequencies
+before running the analyzer. The check also compares five fully shifted
+envelopes against a direct three-frequency DFT.
+
+| FFT points | Median raw error (Hz) | Median refined error (Hz) | 95th percentile refined error (Hz) |
+| ---: | ---: | ---: | ---: |
+| 1024 | 11.1132 | 0.171975 | 0.216740 |
+| 2048 | 7.07735 | 0.017875 | 0.025426 |
+| 16384 | 0.669680 | 0.000159 | 0.007390 |
+| 65536 | 0.183487 | 0.000154 | 0.007360 |
+
+On the five shifted envelopes at 2048 points, median error was 0.128897 Hz
+with linear magnitudes and 0.022273 Hz with log magnitudes. This is a small
+software control, with no claim about capture clocks, Doppler, multipath,
+environmental calibration or time-varying scenes.
+
 ## Measurements and timing
 
 The declared waveform matches the existing offline model: a 17–23 kHz linear sweep lasting 20 ms, both endpoints included, hence **961 samples**, with a symmetric Hann envelope. Alternating mode has an upward and then downward sweep, a 1922-sample cycle. The downward sweep starts `961/48000` seconds after its upward sweep. Multiplication by the corresponding real template precedes the FFT; there is no added high-pass filter or normalization.
@@ -69,6 +141,6 @@ make sanitize
 
 CI runs GCC and Clang on Ubuntu, including sanitizer and fixed-buffer checks. The MATLAB workflows are verified separately.
 
-The original `CMReport` layout and `cm_analyze` interface are unchanged. The additive `CMOutcomeCounts` / `cm_analyze_with_outcomes` interface exposes completion counts separately; these counts are valid only after return 0. The CLI uses that companion interface. The serialized `chirpmotion.native/v1` files and native version are unchanged.
+The original `CMReport` layout and `cm_analyze` interface are unchanged. The additive `CMOutcomeCounts` / `cm_analyze_with_outcomes` interface exposes completion counts separately; these counts are valid only after return 0. The default CLI uses that companion interface. The additive `cm_analyze_detailed` entry point fills `CMDetails` and selects v2. Use the same success check before reading its results. The serialized v1 files and native version are unchanged.
 
 The native implementation, tests and generated signals are covered by [MIT](LICENSE). A native-only package contains the files listed in [RELEASE-MANIFEST.txt](RELEASE-MANIFEST.txt), excluding inherited scripts, recordings and built binaries.

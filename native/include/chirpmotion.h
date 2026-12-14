@@ -37,6 +37,13 @@ typedef struct {
 /* Optional completion metadata. CMReport and cm_analyze keep their original ABI. */
 typedef struct { uint64_t usable, ambiguous, no_signal; } CMOutcomeCounts;
 
+/* Opt-in v2. Screening counts overlap and are not additional sweeps. */
+typedef struct {
+    CMOutcomeCounts outcomes;
+    uint64_t low_edge, high_edge, strong_competitor, second_maximum, high_background, refined;
+    double selected_alignment_score;
+} CMDetails;
+
 void cm_error(CMError *error, const char *format, ...);
 void *cm_alloc(CMHeap *heap, size_t count, size_t size, CMError *error);
 void cm_free(void *pointer);
@@ -52,4 +59,7 @@ int cm_analyze(const char *input, const char *output, const CMOptions *options,
 /* Counts describe successfully written sweep rows; use only after return 0. */
 int cm_analyze_with_outcomes(const char *input, const char *output, const CMOptions *options,
                             CMReport *report, CMOutcomeCounts *outcomes, CMError *error);
+/* Adds diagnostic columns and separate sub-bin estimates. Valid only after return 0. */
+int cm_analyze_detailed(const char *input, const char *output, const CMOptions *options,
+                        CMReport *report, CMDetails *details, CMError *error);
 #endif
