@@ -12,6 +12,7 @@ static void usage(FILE *file) {
           "  --channel 1|2            required for stereo PCM16 WAVE\n"
           "  --start-sample N         one-based known start; otherwise global alignment\n"
           "  --fft-length N           power of two, 1024..65536 (default 16384)\n"
+          "  --details                v2 screen reasons, timing and separate sub-bin estimates\n"
           "  --spectra-csv            also stream full 0..1500 Hz spectra\n"
           "  --max-output-bytes N     total CSV/JSON cap, 1..536870912\n"
           "Input: seekable mono PCM16LE or classic PCM16 WAVE, 48000 Hz, <=1 GiB.\n"
@@ -51,9 +52,11 @@ int main(int argc,char **argv) {
         else if (strcmp(flag,"--fft-length")==0) bit=32;
         else if (strcmp(flag,"--spectra-csv")==0) bit=64;
         else if (strcmp(flag,"--max-output-bytes")==0) bit=128;
+        else if (strcmp(flag,"--details")==0) bit=256;
         else goto invalid;
         if (seen & bit) goto invalid;
         seen|=bit;
+        if (bit==256) continue;
         if (bit==64) { options.spectra=1; continue; }
         if (++i==argc) goto invalid;
         const char *value=argv[i]; uint64_t number=0;
@@ -72,10 +75,14 @@ int main(int argc,char **argv) {
         }
     }
     if (!input || !*input || !output || !*output) goto invalid;
-    CMError error={{0}}; CMReport report; CMOutcomeCounts outcomes;
-    if (cm_analyze_with_outcomes(input,output,&options,&report,&outcomes,&error)!=0) {
+    CMError error={{0}}; CMReport report; CMDetails details;
+    int detailed=(seen & 256)!=0;
+    int status=detailed ? cm_analyze_detailed(input,output,&options,&report,&details,&error)
+                        : cm_analyze_with_outcomes(input,output,&options,&report,&details.outcomes,&error);
+    if (status!=0) {
         fprintf(stderr,"error: %s\n",error.message); return 1;
     }
+    CMOutcomeCounts outcomes=details.outcomes;
     uint64_t sweeps=outcomes.usable+outcomes.ambiguous+outcomes.no_signal;
     uint64_t withheld=outcomes.ambiguous+outcomes.no_signal;
     if (printf("Complete: %llu cycle%s, %llu sweep%s.\n"
@@ -88,6 +95,20 @@ int main(int argc,char **argv) {
         if (fputs("All derived delays and paths withheld; output files are complete.\n",stdout)==EOF) return 1;
     } else if (printf("Derived delays and paths: %llu available, %llu withheld.\n",
                       (unsigned long long)outcomes.usable,(unsigned long long)withheld)<0) return 1;
+    if (detailed) {
+        if (printf("Screen flags (can overlap): %llu low edge, %llu high edge, %llu strong competitor, "
+                   "%llu second maximum, %llu high background.\n"
+                   "Sub-bin estimates: %llu. Discarded %llu leading and %llu trailing samples.\n",
+                   (unsigned long long)details.low_edge,(unsigned long long)details.high_edge,
+                   (unsigned long long)details.strong_competitor,(unsigned long long)details.second_maximum,
+                   (unsigned long long)details.high_background,(unsigned long long)details.refined,
+                   (unsigned long long)report.prefix_samples,(unsigned long long)report.suffix_samples)<0) return 1;
+        if (!options.start_sample &&
+            printf("Normalized match: %.6f selected, %.6f global maximum.\n",
+                   details.selected_alignment_score,report.alignment_score)<0) return 1;
+        if (details.low_edge && !options.start_sample &&
+            fputs("Automatic alignment can absorb arrival delay. Check against an independently known start.\n",stdout)==EOF) return 1;
+    }
     if (printf("Start sample %llu; processing heap peak %zu bytes.\n",
                (unsigned long long)report.start_sample,
                report.peak_heap_bytes)<0 || fflush(stdout)!=0) return 1;

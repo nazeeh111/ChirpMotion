@@ -1,8 +1,8 @@
 # ChirpMotion
 
-Inspect acoustic chirp spectra and screened relative paths with a portable C17 analyzer or the existing MATLAB workflow. The native program streams results without retaining the whole recording.
+Find a beat in a recorded acoustic sweep, see why an estimate was withheld, and check the result against its spectrum. The C17 analyzer streams 48 kHz PCM16 on macOS and Linux. A separate MATLAB workflow reproduces the original experiments.
 
-[Try the native example](#native-analysis-no-matlab-required) · [Analyze a recording](#analyze-your-recording) · [Use MATLAB](#offline-fmcw-analysis-base-matlab)
+[Try the native example](#native-analysis-no-matlab-required) · [Understand a withheld path](#why-was-a-path-withheld) · [Analyze a recording](#analyze-your-recording) · [Use MATLAB](#offline-fmcw-analysis-base-matlab)
 
 ## Native analysis, no MATLAB required
 
@@ -18,6 +18,12 @@ native/build/chirpmotion-native --version
 The demo generates new stereo PCM16 WAVE signals. One contains a known 1 ms delayed chirp, producing a beat near 300 Hz in both sweep directions; another checks automatic alignment after 137 leading samples. No microphone, MATLAB or downloaded recording is needed.
 
 The command prints a fresh `native/build/demo.<suffix>/` directory. Open `delay/summary.json` for settings and sample counts, `delay/cycles.csv` for per-sweep measurements, or `delay/spectra.csv` for the full spectra. Each row reports a peak in Hz, delay in seconds and relative acoustic path in metres under the stated sweep model. That path is not a calibrated distance to an object. The separate `align/summary.json` should report `start_sample: 138` and `discarded_suffix_samples: 19`.
+
+For a closer look, open **`details/cycles.csv`** in the same demo directory.
+Its 2048-point FFT puts the first upward peak at **304.6875 Hz**. The neighboring
+bins give **299.978 Hz** by log-quadratic interpolation. Both numbers stay in
+the row, so the estimate can be compared with the original 300 Hz input.
+[See how the estimate is screened](native/README.md#detailed-output).
 
 Completion reports usable/ambiguous/no_signal totals and how many derived delays and paths are available or withheld. Counts summarize rows, not independent observations. Read the per-sweep `quality` before interpreting a path. The [current generated cycles](docs/results/native-screening-demo-cycles.csv) and [screening settings](docs/results/native-screening-demo-summary.json) preserve that evidence alongside the retained historical output below:
 
@@ -49,6 +55,23 @@ or a calibrated sensor demonstration.
 *First cycle of the generated native demo, with each spectrum scaled to its own peak. A 300 Hz beat lands at the 298.828125 Hz FFT bin; the bin spacing is 2.9296875 Hz. These are generated signals, not captured gestures or a physical distance test. [Spectra](docs/results/native-demo-spectra.csv) · [Historical cycle output](docs/results/native-demo-cycles.csv) · [Historical settings](docs/results/native-demo-summary.json).*
 
 </details>
+
+## Why was a path withheld?
+
+```sh
+native/build/chirpmotion-native --input e6.pcm --mode alternating --details --output e6-report
+```
+
+This bundled recording produced 918 sweeps after automatic alignment. Only
+four passed the heuristic. In `e6-report/summary.json`, **775 low-edge flags**
+show how often the strongest beat was at or below 150 Hz. Check the
+`low_edge` column and the discarded prefix before interpreting an individual
+row. Automatic alignment can absorb arrival delay. Supply `--start-sample`
+only when you know the transmitted waveform's timing origin independently.
+
+The five flags can overlap. The [detailed guide](native/README.md#detailed-output)
+explains each one, the two alignment scores and the limits of sub-bin
+interpolation. The default command still writes the original v1 files.
 
 ## Analyze your recording
 
